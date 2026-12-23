@@ -96,10 +96,8 @@ if (is.null(data_version) || !grepl("^[0-9]{8}T[0-9]{6}Z$", data_version)) {
   stop(sprintf("Invalid DATA_VERSION: %s", data_version %||% "<null>"), call. = FALSE)
 }
 
-# Idempotency guard: export.R now triggers this import inline right after
-# writing current.json, and run_pipeline.R's own 07_import step may also
-# source this file immediately afterwards. Both may legitimately fire in the
-# same R session — only run the DB promotion once per city/dataset per session.
+# Idempotency guard: this file can be sourced more than once in the same R
+# session — only run the DB promotion once per city/dataset per session.
 import_done_key <- paste0(".naturegap_postgres_import_done__", CITY_ID)
 if (identical(mget(import_done_key, envir = .GlobalEnv, ifnotfound = list(NULL))[[1]], data_version)) {
   message(sprintf(
@@ -141,6 +139,33 @@ if (!identical(manifest$cityId, CITY_ID)) {
 if (!identical(manifest$datasetId %||% manifest$dataVersion, data_version)) {
   stop("Manifest datasetId/dataVersion does not match selected DATA_VERSION.", call. = FALSE)
 }
+
+# Nothing below this point runs, and nothing is written to the database, unless
+# every file of the dataset is already online: the site follows the active row,
+# so activating a dataset before its upload takes the city offline.
+source(here::here("07_import", "prune_stale_storage.R"), local = FALSE)
+source(here::here("07_import", "verify_storage_upload.R"), local = FALSE)
+message(sprintf("Checking that %s / %s is fully uploaded to Storage…", CITY_ID, data_version))
+upload_problems <- storage_upload_problems(CITY_ID, data_version, manifest)
+if (length(upload_problems) > 0L) {
+  # Printed separately: R truncates the text of an error at 1,000 characters.
+  message(paste0("  - ", head(upload_problems, 20L), collapse = "\n"))
+  if (length(upload_problems) > 20L) {
+    message(sprintf("  … and %d more", length(upload_problems) - 20L))
+  }
+  skip_postgres_import(sprintf(
+    paste0(
+      "NOT PUBLISHED: %1$s / %2$s is not fully uploaded (%3$d problem(s)). ",
+      "The database and the live city are unchanged.\n",
+      "Upload pipeline-export/%1$s/%2$s/ to Storage, then publish ",
+      "(docs/pipeline-runbook.md, \"Publish a dataset\")."
+    ),
+    CITY_ID, data_version, length(upload_problems)
+  ))
+  return(invisible(NULL))
+}
+message(sprintf("  all %d files are online at the right size", length(manifest$files)))
+warn_if_pointer_differs(CITY_ID, data_version)
 
 # Upsert legend/render percentile bounds. Cheap (one row per metric) and always
 # runs — independent of POSTGRES_IMPORT_CELL_ATTRIBUTES. Conflict target matches
@@ -454,13 +479,7 @@ if (!import_cell_attributes) {
   cat(as.character(jsonlite::toJSON(result, auto_unbox = TRUE, pretty = TRUE)), "\n")
   assign(import_done_key, data_version, envir = .GlobalEnv)
 
-  prune_script <- here::here("07_import", "prune_stale_storage.R")
-  if (file.exists(prune_script)) {
-    source(prune_script, local = FALSE)
-    run_storage_prune_after_promotion(CITY_ID, con)
-  } else {
-    message("07_import/prune_stale_storage.R not found; stale Storage objects were not pruned.")
-  }
+  run_storage_prune_after_promotion(CITY_ID, con)
   return(invisible(result))
 }
 
@@ -584,13 +603,7 @@ cat("PostgreSQL import complete:\n")
 cat(as.character(result$result[[1]]), "\n")
 assign(import_done_key, data_version, envir = .GlobalEnv)
 
-prune_script <- here::here("07_import", "prune_stale_storage.R")
-if (file.exists(prune_script)) {
-  source(prune_script, local = FALSE)
-  run_storage_prune_after_promotion(CITY_ID, con)
-} else {
-  message("07_import/prune_stale_storage.R not found; stale Storage objects were not pruned.")
-}
+run_storage_prune_after_promotion(CITY_ID, con)
 }
 
 run_postgres_import()

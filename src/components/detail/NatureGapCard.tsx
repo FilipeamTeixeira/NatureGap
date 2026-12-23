@@ -8,6 +8,8 @@ import {
   OPPORTUNITY_LABEL_TEXT,
   formatSpeciesChange,
   opportunityBand,
+  opportunityDirectionClear,
+  type CellOpportunity,
   type CellOpportunityGroup,
   type OpportunityGapInfo,
   type OpportunityGroupLabel,
@@ -16,16 +18,20 @@ import {
 const LABEL_CLASS: Record<OpportunityGroupLabel, string> = {
   checked: 'bg-[#DDEAD8] text-[#2E6F40]',
   mismatch: 'bg-[#FDF0E4] text-[#9B6A1A]',
+  unclear: 'bg-[#E9EEF5] text-[#44597A]',
   insufficient: 'bg-[#F0F0EE] text-[#667066]',
 };
 
 /** The panel header's badge for a place's Room to grow (opportunity gap). */
-export function opportunityHeadline(gap: number | null | undefined): { text: string; className: string } {
+export function opportunityHeadline({ gap, range }: Pick<CellOpportunity, 'gap' | 'range'>): { text: string; className: string } {
   switch (opportunityBand(gap)) {
     case 'gain':
       return { text: `${formatSpeciesChange(gap as number)} native species possible`, className: 'bg-[#EEE7F4] text-[#440154]' };
     case 'loss':
-      return { text: 'Richer than greener places like it', className: 'bg-[#FCF6CC] text-[#5C5300]' };
+      return {
+        text: opportunityDirectionClear(range) ? 'Richer than greener places like it' : 'May be richer than greener places like it',
+        className: 'bg-[#FCF6CC] text-[#5C5300]',
+      };
     case 'same':
       return { text: 'No clear gain', className: 'bg-[#F0F0EE] text-[#667066]' };
     default:
@@ -101,7 +107,7 @@ export default function NatureGapCard({
 }: NatureGapCardProps) {
   const opportunity = cell.opportunity;
   if (!opportunity) return null;
-  const { expected, gap, gapChecked, groups, rare } = opportunity;
+  const { expected, gap, range, gapChecked, groups, rare } = opportunity;
   const band = opportunityBand(gap);
   const anyChecked = Object.values(info?.groups ?? {}).some((group) => group?.label === 'checked');
   const orderedGroups = OPPORTUNITY_GROUP_ORDER
@@ -145,6 +151,14 @@ export default function NatureGapCard({
           Of that, {formatSpeciesChange(gapChecked)} is in species groups whose predictions matched {cityName}&apos;s records.
         </p>
       )}
+      {range && (
+        <p className="text-[12px] text-[#667066] leading-relaxed mt-2">
+          <span className="font-semibold text-[#1F2A1F]">
+            Likely between {formatSpeciesChange(range.low)} and {formatSpeciesChange(range.high)}.
+          </span>
+          {!opportunityDirectionClear(range) && ' That includes zero, so it isn’t clear yet whether greener places like this one hold more or fewer.'}
+        </p>
+      )}
 
       {orderedGroups.length > 0 && (
         <div className="mt-4 pt-4 border-t border-[#E4E7E1]">
@@ -179,6 +193,7 @@ export default function NatureGapCard({
       <p className="text-[11px] text-[#A8B4A8] mt-4 leading-snug">
         Expected species are summed chances of occurring, not a count. Every species group counts;
         each is labelled by how well its predictions matched what people recorded in {cityName}.
+        {range && ' “Likely” is an 80% range: how far the number could move had people recorded other parts of the city more or less. Other errors are not included.'}
       </p>
 
       <div className="mt-4 flex gap-2">

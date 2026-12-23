@@ -4,10 +4,10 @@
 # every object whose path does not belong to the active dataset's storage_prefix
 # (plus the city's current.json pointer).
 #
-# PIPELINE_STORAGE_PRUNE=0 skips it, so a promotion can be checked on the live
-# site while the previous dataset still exists to promote back to
-# (public.promote_pipeline_dataset). Prune afterwards by promoting again
-# without it. docs/pipeline-runbook.md, "Manual publish workflow".
+# Off unless PIPELINE_STORAGE_PRUNE=1, so a promotion can be checked on the live
+# site while the previous dataset still exists to go back to. Prune afterwards
+# by publishing the same dataset again with it set to 1.
+# docs/pipeline-runbook.md, "Publish a dataset".
 
 PIPELINE_EXPORT_BUCKET <- "pipeline-export"
 
@@ -232,9 +232,9 @@ prune_stale_pipeline_storage <- function(city_id, con) {
 }
 
 run_storage_prune_after_promotion <- function(city_id, con) {
-  if (identical(Sys.getenv("PIPELINE_STORAGE_PRUNE", unset = "1"), "0")) {
+  if (!identical(Sys.getenv("PIPELINE_STORAGE_PRUNE", unset = "0"), "1")) {
     message(sprintf(
-      "Skipping Storage prune for %s: PIPELINE_STORAGE_PRUNE=0. Earlier datasets stay in Storage until a promotion without it.",
+      "Earlier %s datasets were kept in Storage. Once the live site is right, publish again with PIPELINE_STORAGE_PRUNE=1 to delete them.",
       city_id
     ))
     return(invisible(NULL))

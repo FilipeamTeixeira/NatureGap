@@ -83,7 +83,7 @@ Current implementation note:
   anything else = 1.
 - iNaturalist observers enter as pseudonyms: `inat:` + an HMAC-SHA256 of the
   iNaturalist user id, keyed with a random secret drawn once per ingest run and
-  never stored (`01_ingest/ingest.R`). One person's records share a pseudonym
+  never stored (`01_ingest/ingest_inat.R`). One person's records share a pseudonym
   within a run, which is what lets them be grouped into visits; a plain hash
   would not do, because user ids are sequential and public. Archives fetched
   before 2026-10-05 carry no iNaturalist observer at all. GBIF's `recordedBy` is
@@ -110,6 +110,48 @@ Eligibility rules for app observations before R import:
   added while it is in progress, so neither can skip review.
   (`supabase/migrations/20261002090000_observation_integrity_privacy.sql`;
   checks in `scripts/check-observation-integrity.sql`.)
+
+**One record, counted once.** GBIF republishes iNaturalist's research-grade
+records, so the two archives overlap. A GBIF row from iNaturalist's dataset is
+dropped when the iNaturalist id in its `occurrenceID` is in our own iNaturalist
+archive; the iNaturalist version is kept because it carries the geoprivacy flags
+and observer pseudonym. A GBIF copy whose original we do not hold is kept (2–17
+per city). Duplicates between other GBIF datasets are not detected.
+
+**GBIF dates.** `eventDate` is ISO 8601, with an optional time, zone and range.
+The record takes the single day it names, as written, whatever the time format.
+A range across several days, or a month or year alone, names no visit day and is
+dropped as undated. (`load_obs_for_tiling()`, `pipeline/02_habitat/process_tile.R`)
+
+Records entering the analysis, all streams, whole download area. "Rules" applies
+the two rules above to the archives of August 2026 (Porto: October 2026).
+"Re-fetched" also replaces iNaturalist for Amsterdam, Gent and Yokohama with the
+download of 2026-12-22, the first for these cities to carry accuracy, geoprivacy
+and observers, so the gates of §3.1 now apply to it. Porto's archive already had
+them. GBIF archives are unchanged, so in those three cities iNaturalist runs four
+months later.
+
+| City | 125 m gate (Nature gap): before | rules | re-fetched |
+| --- | --- | --- | --- |
+| Porto | 301,906 | 294,675 | — |
+| Amsterdam | 259,013 | 244,627 | 239,052 |
+| Gent | 336,480 | 328,014 | 325,180 |
+| Yokohama | 22,546 | 20,501 | 18,322 |
+
+The map cells use the 30 m gate. The tiles behind the October 2026 maps of
+Amsterdam, Gent and Yokohama were built on 26 August 2026, before the gates of
+§3.1 existed, so those maps count every archived record, whatever its age or
+accuracy ("in October tiles"). The Nature gap was never affected: it reads the
+raw files with the gates applied.
+
+| City | in October tiles | with gates | rules | re-fetched |
+| --- | --- | --- | --- | --- |
+| Porto | 293,742 | 293,742 | 287,694 | — |
+| Amsterdam | 1,169,251 | 252,106 | 240,293 | 226,331 |
+| Gent | 1,298,608 | 320,914 | 313,394 | 304,047 |
+| Yokohama | 53,239 | 22,181 | 20,482 | 16,675 |
+
+Datasets exported before 2026-12-22 still count the copies.
 
 ### 3.1 Observation quality gates
 
@@ -142,14 +184,14 @@ Two design points decide the coverage cost:
    Amsterdam's records and 42.9% of Gent's, with the worst stated values at
    2,700 km.
 
-Effect on the GBIF stream, measured on the archives as fetched:
+Effect on the GBIF stream, after removing copies of our iNaturalist records:
 
-| City | records | after gates | retained | of survivors, accuracy unknown |
+| City | records in archive | after copies and gates | retained | of survivors, accuracy unknown |
 | --- | --- | --- | --- | --- |
-| Porto | 299,071 | 272,367 | 91.1% | 95.6% |
-| Amsterdam | 1,118,999 | 207,381 | 18.5% | 86.9% |
-| Gent | 1,246,884 | 279,431 | 22.4% | 44.0% |
-| Yokohama | 42,539 | 11,662 | 27.4% | 84.4% |
+| Porto | 298,086 | 261,404 | 87.7% | 98.4% |
+| Amsterdam | 1,118,999 | 191,030 | 17.1% | 91.7% |
+| Gent | 1,246,884 | 262,478 | 21.1% | 44.7% |
+| Yokohama | 42,539 | 9,864 | 23.2% | 99.2% |
 
 Amsterdam and Yokohama lose most of their GBIF records, and 29.8% of Yokohama's
 archive was `PRESERVED_SPECIMEN` alone. Both cities were already the weakest
@@ -1607,13 +1649,29 @@ Every run re-tests each group and labels it; nothing is withheld:
 - **checked** — per well-recorded block (a present species would have been
   recorded at least once with probability ≥ 0.5, median over the group's
   species), the group's expected species predict its recorded species beyond
-  effort: partial Spearman ρ ≥ 0.2 with p < 0.05 after removing log visits,
-  expectations cross-validated 5-fold by block.
-- **mismatch** — tested on 20 or more well-recorded blocks and did not match.
-  Not a lack of data: Porto's plants have about 10,000 records, but they pile up
-  where botanists and gardens are; whether the model or the records are wrong
-  there, this data cannot say.
+  effort: partial Spearman ρ ≥ 0.2 after removing log visits, and the whole 95%
+  range of ρ above zero.
+- **mismatch** — tested, and the whole range is below 0.2: a match can be ruled
+  out. Whether the model or the records are wrong there, this data cannot say.
+- **unclear** — tested, but the range allows both a match and none.
 - **insufficient** — fewer than 20 well-recorded blocks: too few records to test.
+
+Expectations are cross-validated 5-fold by 1 km square (16 blocks): a block is
+never predicted from its neighbours in the same square. Squares are dealt into
+folds five ways and the predictions averaged. The range comes from resampling
+the squares 1,000 times, because neighbouring blocks are not independent
+evidence. The range covers which places were recorded, not bias shared by all
+of them, nor the choice of model.
+
+Until 2026-12-22 the test used one random split by block and called a group
+checked at p < 0.05, which treats blocks as independent. Repeating both ways of
+splitting five times with different seeds showed that holding out squares
+hardly changes ρ, but that one split can decide the label: Amsterdam's birds
+passed 1 of 5 random splits and 5 of 5 by square. In simulated data where
+neighbours are alike and nothing links expected and recorded species, the old
+rule called 10% checked and this one 3%. The rules were set after seeing those
+repeats. Only the labels, the checked share and the diagnostics depend on the
+test; expected species and gaps come from models fitted to every block.
 
 Two citywide diagnostics are recorded beside the labels: *signal* (in
 well-recorded blocks, cross-validated occupancy separates recorded from
@@ -1622,6 +1680,38 @@ permutations; also per group) and *direction* (woodland birds gain in greener
 places like theirs, built-up birds have a positive built-cover coefficient). Before the
 labels, Porto and Gent passed all three tests for birds and other vertebrates in
 the prototype, and the stage reproduces them to the 4th decimal.
+
+**Ranges.** Every gap that rests on a comparison comes with an 80% range: how far
+it could move had other 1 km squares of the city been recorded more or less.
+Cells already in the greener quarter have none, because their zero is a
+definition, not a measurement.
+
+- *Per cell* (`opportunity_gap_low`, `opportunity_gap_high`): first-order. How
+  far each square moves each species' coefficients (its part of a
+  cluster-robust variance) is carried through to the cell's gap and summed over
+  species before squaring, because species recorded in the same squares err
+  together.
+- *Citywide means*, over the cells compared, in total and per group (`gapMean`):
+  100 refits of every species on squares resampled with replacement, read on
+  2,000 cells. First order is too narrow here: against 120 full refits in Porto
+  it gave 73% of the spread of the city's mean gap and 60% of the birds', while
+  matching the spread of single cells (median ratio 1.00, 77% of refits inside).
+- Every run repeats that comparison for its cells. Where fewer than 80% of the
+  refits fall inside their ranges, all of the city's cell ranges are widened by
+  one factor until 80% do; they are never narrowed. Recorded in
+  `validation.gapRange` (`widthRatio` and `refitsInside` before widening,
+  `widened` the factor).
+
+A species' coefficients can stop short of their optimum or on a saddle beside
+it; the ranges finish such fits first, and if one still has no usable curvature
+the whole city's ranges are withheld rather than leave it out. The gaps keep the
+original fits: finishing them all moves no cell's gap by more than 0.4 species in
+Porto or Amsterdam (4,000 cells each).
+
+The ranges cover which places were recorded. They do not cover bias shared by
+all records, errors in the habitat layers, the choice of model, or the choices
+of what counts as greener and alike. They are also not the range of what
+planting would do (§15.5).
 
 2026-10-06 runs, with the corrected taxon groups (ρ in brackets):
 
@@ -1650,6 +1740,61 @@ modelled once in each group (Porto 262 → 255 species). Yokohama's one
 with ρ ≥ 0.2, as for Porto's fungi, failed on p ≥ 0.05: too few well-recorded
 blocks to be sure.
 
+2026-12-22 runs, with each iNaturalist record counted once, GBIF dates read in
+full and iNaturalist downloaded again (§3). Published for all four cities on
+2026-12-22.
+
+| | Porto | Gent | Amsterdam | Yokohama |
+| --- | --- | --- | --- | --- |
+| Native species counted | 251 | 478 | 461 | 41 |
+| Introduced species left out | 75 | 490 | 102 | 7 |
+| Birds | checked (0.43) | checked (0.47) | **mismatch** (0.29) | **mismatch** (−0.10) |
+| Other vertebrates | checked (0.49) | **mismatch** (−0.06) | checked (0.64) | insufficient (none modelled) |
+| Plants | **mismatch** (−0.41) | checked (0.43) | insufficient | insufficient |
+| Insects | insufficient | insufficient | insufficient | insufficient |
+| Fungi | insufficient | **mismatch** (0.25) | insufficient | insufficient |
+| Other invertebrates | checked (0.41) | insufficient | insufficient | insufficient |
+| Checked groups' share of all change (gains and losses) | 45% | 55% | 2% | 0% |
+| Signal: median AUC (null 97.5%) | 0.620 (0.518) | 0.642 (0.513) | 0.593 (0.517) | 0.616 (0.559) |
+| Direction checks right | 8 of 9 | 7 of 8 | 8 of 9 | 0 of 0 |
+| Opportunity gap per cell: median / p90 | 2.8 / 10.9 | 2.1 / 29.0 | 0.0 / 13.0 | 0.0 / 1.4 |
+| Cells with a gap below zero / below −1 | 10% / 7% | 20% / 17% | 37% / 34% | 8% / 3% |
+| Rare native species listed (records) | 1,862 (7,058) | 2,386 (8,263) | 2,635 (12,721) | 1,152 (3,807) |
+
+Fewer groups can be tested because the two sources name observers differently, so
+a record held by both had counted as two people finding the same species on the
+same day. That raised the estimated chance of detection, and with it the number
+of blocks that looked well recorded (Gent's plants: 140 → 44).
+
+Same data under the current test (1 km squares, five repeats, ranges; ρ with its
+95% range). Exported locally on 2026-12-23; not published yet, so the site
+still shows the labels above. Expected species and gaps are identical in
+every cell.
+
+| | Porto | Gent | Amsterdam | Yokohama |
+| --- | --- | --- | --- | --- |
+| Birds | checked (0.44, 0.26 to 0.56) | checked (0.42, 0.16 to 0.58) | checked (0.43, 0.17 to 0.68) | **unclear** (0.12, −0.27 to 0.55) |
+| Other vertebrates | checked (0.49, 0.05 to 0.71) | **mismatch** (−0.12, −0.40 to 0.17) | checked (0.68, 0.35 to 0.84) | insufficient (none modelled) |
+| Plants | **unclear** (−0.18, −0.57 to 0.31) | checked (0.63, 0.32 to 0.75) | insufficient | insufficient |
+| Insects | insufficient | insufficient | insufficient | insufficient |
+| Fungi | insufficient | **unclear** (0.05, −0.24 to 0.39) | insufficient | insufficient |
+| Other invertebrates | checked (0.48, 0.06 to 0.70) | insufficient | insufficient | insufficient |
+| Checked groups' share of all change (gains and losses) | 45% | 55% | 32% | 0% |
+| Signal: median AUC (null 97.5%) | 0.605 (0.519) | 0.635 (0.511) | 0.579 (0.517) | **0.545 (0.556)** |
+| Mean gap over the cells compared (80% range) | 5.5 (2.3 to 8.6) | 10.6 (6.4 to 14.8) | −0.7 (−4.8 to 3.4) | 0.7 (−0.3 to 1.7) |
+| Same, birds | 2.6 (1.1 to 4.0) | 4.1 (1.8 to 6.4) | 5.1 (4.0 to 6.3) | 1.0 (0.3 to 1.7) |
+| Same, plants | 0.6 (−0.4 to 1.7) | 4.6 (3.2 to 6.0) | −5.5 (−8.3 to −2.6) | 0.0 (−0.4 to 0.3) |
+| Cells compared whose whole range is a gain or a loss | 46% | 55% | 41% | 27% |
+| — of gaps ≥ 0.5 / of gaps ≤ −1 | 55% / 5% | 65% / 36% | 41% / 45% | 40% / 40% |
+| Refits inside the cells' ranges before widening (factor) | 78% (×1.04) | 74% (×1.14) | 72% (×1.19) | 66% (×1.36) |
+
+Labels near a threshold can still turn on the seed. Over four seeds, both of
+Amsterdam's tested groups and Porto's birds and other vertebrates stayed
+checked every time, but Porto's other invertebrates (27 blocks in 11 squares)
+were checked twice and unclear twice, which moves the city's checked share
+between 45% and 40%, and its plants were unclear three times and a mismatch
+once. Gent and Yokohama were run with one seed.
+
 Gent's plant and insect records come largely from naturalists who log many
 species per outing, and behave like surveys; Porto's are mostly single photos.
 Amsterdam loses most of its records to the 125 m GPS gate (698,000 of 1.17
@@ -1659,7 +1804,7 @@ European, none of which occur there.
 
 ### 15.5 Interpretation and limits
 
-- The parts labelled mismatch or insufficient are shown, not checked: the map
+- The parts labelled mismatch, unclear or insufficient are shown, not checked: the map
   must say which share of a number is which, and a city's figure is only as
   firm as its checked share.
 - It covers the common species of each city (those recorded at 10 or more
@@ -1705,8 +1850,9 @@ places like it"; cells without a comparison are grey. A legend switch draws
 `opportunityGap` (all groups, the default) or `opportunityGapChecked` (checked
 groups only), and the legend states the city's checked share of the change. The
 panel shows it under the Nature gap card: expected species, the gap, its checked
-part, every group with its label and top species, and the rare species found
-nearby; `opportunityOnly` cells show this alone. Every layer but Room to grow
+part, its range (“Likely between …”, saying so where the range includes zero;
+parks and older exports have none), every group with its label (*unclear* reads
+“Not clear yet”) and top species, and the rare species found nearby; `opportunityOnly` cells show this alone. Every layer but Room to grow
 leaves `opportunityOnly` cells out. The record-based Nature Gap score (§8), the
 ecological residual layer and "Where to look next" (§10) are out of the layer
 list while every city's residual window is observation-dominated (§8.4).
@@ -1845,7 +1991,7 @@ these data, and it is reported, not scored, except as the `protect` gate.
 ### 16.7 On the map
 
 The **Nature gap** layer draws the four classes on green cells only (tile field
-`focusClass`; purple, orange, dark green, pale green), other cells transparent.
+`focusClass`; dark purple, amber, teal, pale green), other cells transparent.
 Hover gives the class and the number of native species nearby; the panel leads
 with the class, its plain-language reasons (stepping stone, busy wildlife route,
 street trees carrying routes, weak corridor stretch; species within 50 m;

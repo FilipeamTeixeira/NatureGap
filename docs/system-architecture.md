@@ -92,6 +92,8 @@ R pipeline:
   Landsat LST, canopy height, PlanetScope, PT/NL CIR orthophoto NIR)
 - `pipeline/01_ingest/tile_registry.R`: AOI tiling for the tiled passes
 - `pipeline/01_ingest/ingest.R`: raw environmental and biodiversity ingest
+- `pipeline/01_ingest/ingest_inat.R`: iNaturalist records; run by `ingest.R`, or
+  alone to refresh one city
 - `pipeline/01_ingest/export_supabase_observations.R`: approved app observations
   out of `pipeline_observations_export` into `raw/supabase_observations.gpkg`
 - `pipeline/02_spatial/spatial_base.R`: whole-AOI hex grid and green spaces
@@ -109,7 +111,10 @@ R pipeline:
   patch-scale expected richness
 - `pipeline/06_export/export.R`: PMTiles, Storage products, and UI JSON exports
 - `pipeline/07_import/import_to_postgres.R`: optional PostgreSQL dataset import
-- `pipeline/07_import/prune_stale_storage.R`: removes superseded Storage objects
+- `pipeline/07_import/verify_storage_upload.R`: checks every file is online before
+  a dataset is made active
+- `pipeline/07_import/prune_stale_storage.R`: removes superseded Storage objects,
+  only when `PIPELINE_STORAGE_PRUNE=1`
 
 Supabase:
 
@@ -696,9 +701,9 @@ R pipeline
 ↓
 Versioned pipeline products
 ↓
-PostgreSQL import and active dataset promotion
-↓
 Supabase Storage upload
+↓
+Upload check, then active dataset promotion in PostgreSQL
 ↓
 Frontend manifest discovery
 ↓

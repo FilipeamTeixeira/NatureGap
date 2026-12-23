@@ -86,7 +86,7 @@ Upload the whole versioned folder, then the city pointer:
 <city-id>/<dataset-id>/…                             (every file the export staged)
 <city-id>/<dataset-id>/hexgrid.pmtiles               (or hexgrid-shard-NN.pmtiles when SHARD_TILES is on)
 <city-id>/<dataset-id>/cell-details/cell-details-NNN.json.gz
-<city-id>/current.json                               (last: it is what the site follows)
+<city-id>/current.json                               (last: the site falls back to it)
 ```
 
 The `current.json` to upload is the one the export wrote. If it was restored to
@@ -136,22 +136,42 @@ order by generated_at desc;
 
 `dataset_id` and `generated_at` should match the `current.json` you uploaded.
 
-### Promote a sharded city, and keep a way back
+### Publish a dataset
 
-`sync:pipeline-from-storage` cannot stage sharded tilesets. Promote from the
-local export instead — it reads the export folder and never touches the tiles:
+The site follows the active row in `pipeline_datasets`. Exporting does not
+change it: a dataset goes live only when this command is run, one city at a
+time, after its files are uploaded (Step 1):
 
 ```bash
-cd pipeline && NATUREGAP_CITY=porto POSTGRES_IMPORT_ENABLED=1 PIPELINE_STORAGE_PRUNE=0 NATUREGAP_DATA_VERSION=<dataset-id> Rscript --vanilla 07_import/import_to_postgres.R
+cd pipeline && NATUREGAP_CITY=porto NATUREGAP_DATA_VERSION=<dataset-id> POSTGRES_IMPORT_REQUIRED=1 Rscript --vanilla 07_import/import_to_postgres.R
 ```
 
-`PIPELINE_STORAGE_PRUNE=0` leaves the previous dataset in Storage, so if the
-live site is wrong the old one can be promoted back
-(`select public.promote_pipeline_dataset('<city>', '<old-id>')` and its
-`current.json` re-uploaded). Once the site is right, run the same command
-without `PIPELINE_STORAGE_PRUNE=0` to delete the earlier datasets.
+It reads the local export folder and first checks that the manifest and every
+file it lists are in Storage at the right size
+(`07_import/verify_storage_upload.R`, about 10 seconds). If anything is missing
+it names the files, stops with an error and changes nothing. A `current.json`
+that points to another dataset only gives a note.
+
+Then check the live site. Earlier datasets stay in Storage until you delete
+them, so there is a way back:
+
+- **The site is wrong:** run the same command with the previous dataset id, and
+  upload its `current.json` again. This needs that dataset's folder in
+  `pipeline-export/<city>/` on this machine, so keep it until the new one is
+  confirmed.
+- **The site is right:** run the same command again with
+  `PIPELINE_STORAGE_PRUNE=1` added. It deletes every other dataset of that city
+  from Storage, which cannot be undone.
+
+Until then Storage holds both versions (roughly 110–320 MB per city). If space
+is tight, publish, check and prune one city before starting the next.
 
 ### Optional — promote without auto-activate
+
+The database refuses to activate a dataset, by any route, unless its manifest
+and at least one `.pmtiles` file are in Storage
+(`20261222100000_require_storage_files_for_active_dataset.sql`). It does not
+compare every file, so prefer the publish command above.
 
 Import with `activate = false`, then promote manually as an app admin in the
 SQL editor:
@@ -166,9 +186,9 @@ Use this when you want a human checkpoint before the new version goes live.
 
 Uploading to the `pipeline-export` bucket updates map tiles and `current.json`
 only. It does **not** update `public.pipeline_datasets`, `cell_attributes`, or
-`green_spaces`. Those tables are populated by `public.import_pipeline_dataset`,
-which the R pipeline runs when `POSTGRES_IMPORT_ENABLED="1"` is set **during
-the R export step** — not when Next.js reads `.env.local`.
+`green_spaces`. Those tables are populated by `07_import/import_to_postgres.R`
+when `POSTGRES_IMPORT_ENABLED="1"` is set — not by the export step, and not when
+Next.js reads `.env.local`.
 
 After a manual bucket upload, sync the active Storage pointer into Postgres:
 
@@ -275,7 +295,11 @@ cd pipeline && Rscript -e 'suppressMessages({library(sf);library(jsonlite)}); t<
 ```
 
 Regenerating it is cheap when the tile caches (`tiled_combined.rds`,
-`tiled_obs_all.rds`) are present — step 3 loads them instead of re-tiling.
+`tiled_obs_all.rds`) are present — step 3 loads them instead of re-tiling. They
+are rebuilt automatically when a raw observation file is newer than the cache
+(the app-observation file counts only when its export is enabled). A change to
+the code or to the gates in `config.R` is not detected: set
+`FORCE_TILED_REPROCESS=1` for that.
 
 `05_opportunity/opportunity_gap.R` (methodology §15) needs:
 
@@ -311,7 +335,8 @@ It never breaks a run: with an input missing or on any error it warns
 previous run's `opportunity_gap.csv` and `opportunity_model.json` so a stale gap
 cannot be exported against a rebuilt grid. A city that fails its own validation
 still gets both files, with `validation.pass = false` in the JSON. To run it
-alone (about 2 min for Porto; 6–12 min and up to 3.3 GB for Amsterdam and Gent):
+alone (about 4 min for Porto, 16 for Amsterdam and 30 for Gent, on four processes;
+`OPPORTUNITY_CORES` sets how many, fewer needs less memory):
 
 ```bash
 cd pipeline && NATUREGAP_CITY=porto Rscript --vanilla 05_opportunity/opportunity_gap.R
@@ -348,8 +373,9 @@ The full run:
    `SUPABASE_OBSERVATIONS_REQUIRED="1"`.
 2. Runs the R ecological pipeline.
 3. Generates PMTiles and versioned manifests.
-4. Imports `cell_attributes` and `green_spaces` into PostgreSQL only when
-   `POSTGRES_IMPORT_ENABLED="1"` or `POSTGRES_IMPORT_REQUIRED="1"`.
+4. Runs the publish step only when `POSTGRES_IMPORT_ENABLED="1"` or
+   `POSTGRES_IMPORT_REQUIRED="1"`. A new dataset is not uploaded yet at that
+   point, so it reports `NOT PUBLISHED` and leaves the live city alone.
 5. Updates local `pipeline-export/<city>/current.json`.
 
 Approved observations only affect R outputs after a full pipeline refresh.
@@ -375,24 +401,33 @@ dataset_id)` (admin-only). This section documents how to use it deliberately.
   has been used. This must be set deliberately for scheduled runs (see
   `.env.example`).
 
+### Refreshing only the iNaturalist records
+
+```bash
+cd pipeline && NATUREGAP_CITY=gent Rscript --vanilla 01_ingest/ingest_inat.R
+```
+
+It replaces `raw/inat_observations.gpkg` only after a complete download. If a
+request keeps failing, or fewer than 99% of the announced records arrive, it
+stops with an error and the current file stays. That also stops a full ingest;
+run it again. The previous file is kept as
+`raw/inat_observations_<its date>.gpkg`. Refresh one city at a time: iNaturalist
+asks for at most about one request per second. The next run rebuilds the tiles.
+
 ### What each scheduled run does (one combined pass)
 
 1. Re-pull GBIF and iNaturalist records fresh for the run.
 2. Pull every structured survey that reached **`approved`** status since the last
    run (requires `SUPABASE_OBSERVATIONS_ENABLED="1"`).
 3. Recompute every score from this single combined snapshot.
-4. Write the result as a **new row in `pipeline_datasets`** with a fresh
-   `dataset_id`, leaving **`is_active = FALSE`**. Nothing is published yet.
+4. Write the result to a new `pipeline-export/<city>/<dataset-id>/` folder.
+   Nothing is published yet.
 
 ### Publishing (manual promotion step)
 
 5. An **Approver/Admin** spot-checks the new dataset's numbers against the
    previous active version (a handful of parks; confirm nothing looks broken),
-   then promotes it:
-
-   ```sql
-   select public.promote_pipeline_dataset('<city_id>', '<new_dataset_id>');
-   ```
+   then uploads and publishes it ("Publish a dataset" above).
 
    This flips `is_active` to TRUE for that `dataset_id` (and FALSE for the prior
    one) — the actual "publish" step. This is the same Approver role that signs

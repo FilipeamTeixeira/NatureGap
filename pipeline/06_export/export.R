@@ -634,7 +634,9 @@ opportunity_json_names <- function(x) {
 opportunity_detail_json <- function(opp, labels) {
   groups <- sub("^expected_", "", grep("^expected_", names(opp), value = TRUE))
   groups <- setdiff(groups, "species")
-  num <- function(x) sprintf("%.2f", replace(x, !is.finite(x), 0))
+  # Null, never 0, where a cell has no value: a gap of 0 says the cell is already
+  # among the greener quarter. A run from before the ranges has no such columns.
+  num <- function(x) if (is.null(x)) "null" else ifelse(is.finite(x), sprintf("%.2f", x), "null")
   group_json <- vapply(groups, function(g) {
     label <- labels[[g]]$label %||% "insufficient"
     sprintf('{"group":"%s","label":"%s","expected":%s,"gap":%s,"top":%s}',
@@ -643,8 +645,9 @@ opportunity_detail_json <- function(opp, labels) {
   }, character(nrow(opp)))
   group_json <- matrix(group_json, nrow = nrow(opp))
   sprintf(
-    '{"expected":%s,"gap":%s,"gapChecked":%s,"groups":[%s],"top":%s,"rare":{"count":%d,"species":%s}}',
-    num(opp$expected_species), num(opp$opportunity_gap), num(opp$gap_checked),
+    '{"expected":%s,"gap":%s,"gapLow":%s,"gapHigh":%s,"gapChecked":%s,"groups":[%s],"top":%s,"rare":{"count":%d,"species":%s}}',
+    num(opp$expected_species), num(opp$opportunity_gap),
+    num(opp$opportunity_gap_low), num(opp$opportunity_gap_high), num(opp$gap_checked),
     apply(group_json, 1L, paste, collapse = ","),
     opportunity_json_names(opp$top_species),
     as.integer(replace(opp$rare_species_n, is.na(opp$rare_species_n), 0L)),
@@ -670,8 +673,9 @@ opportunity_manifest <- function(record, opportunity_only_cells) {
       "expected here. Summed occupancy probabilities over the city's commonly",
       "recorded native species — not a census, not a deficit.",
       "Every group counts; each carries a per-city label from its own records test:",
-      "checked, mismatch (tested, did not match the records) or insufficient",
-      "(too few well-recorded blocks to test)."
+      "checked, mismatch (tested, did not match the records), unclear (tested,",
+      "the records cannot tell yet) or insufficient (too few well-recorded",
+      "blocks to test)."
     ),
     method = record$method,
     tileFields = list(expected = "expectedSpecies", gap = "opportunityGap",
@@ -1001,18 +1005,10 @@ stage_versioned_exports <- function(validation, cell_count, park_count, tilesets
   cat(sprintf("Written: %s\n", manifest_path))
   cat(sprintf("Written: %s\n", CURRENT_POINTER_PATH))
 
-  # Promote this dataset in pipeline_datasets as part of the same publish
-  # operation that declares it "current" — current.json and the DB's active-
-  # dataset row must never drift apart by being updated independently.
-  import_script <- here::here("07_import", "import_to_postgres.R")
-  if (file.exists(import_script)) {
-    source(import_script, local = FALSE)
-  } else {
-    warning(
-      "07_import/import_to_postgres.R not found; pipeline_datasets was NOT updated for this publish.",
-      call. = FALSE
-    )
-  }
+  # Exporting does not publish. The site follows the active row in
+  # pipeline_datasets, and these files are not online yet, so activating the
+  # dataset here would take the city offline. 07_import/import_to_postgres.R
+  # activates it once every file is in Storage.
 
   invisible(list(manifest = manifest_path, current = CURRENT_POINTER_PATH, files = files))
 }
@@ -2422,3 +2418,8 @@ for (f in staged$files) {
   cat(sprintf("  ✓ %s (%.1f MB)\n", f, sz))
 }
 cat(sprintf("Also upload/update stable pointer: pipeline-export/%s/current.json\n", CITY_ID))
+cat("\nThis dataset is NOT live yet. Once everything is uploaded, publish it from pipeline/ with:\n")
+cat(sprintf(
+  "  NATUREGAP_CITY=%s NATUREGAP_DATA_VERSION=%s POSTGRES_IMPORT_REQUIRED=1 Rscript --vanilla 07_import/import_to_postgres.R\n",
+  CITY_ID, DATA_VERSION
+))

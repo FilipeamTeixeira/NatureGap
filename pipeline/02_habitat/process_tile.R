@@ -1060,7 +1060,34 @@ apply_obs_quality_gates <- function(obs) {
   obs
 }
 
+# GBIF republishes iNaturalist's research-grade records under this dataset key.
+INAT_GBIF_DATASET_KEY <- "50c9509d-22c7-4a22-a47d-8c48425ef4a7"
+
+# TRUE for each GBIF row that is a copy of a record in our own iNaturalist
+# archive. Matched on the iNaturalist id that ends its occurrenceID, so a GBIF
+# copy whose original we do not hold is kept.
+is_gbif_copy_of_inat <- function(raw, inat_ids) {
+  if (!all(c("datasetKey", "occurrenceID") %in% names(raw)) || length(inat_ids) == 0L) {
+    return(rep(FALSE, nrow(raw)))
+  }
+  id <- suppressWarnings(as.numeric(sub("^.*/", "", raw$occurrenceID)))
+  raw$datasetKey %in% INAT_GBIF_DATASET_KEY & !is.na(id) & id %in% inat_ids
+}
+
+# The single day a GBIF eventDate names, or NA when it names none. GBIF writes
+# ISO 8601 with an optional time, zone and "start/end" range. A range inside one
+# day is that day; a range over several days, a month or a year is not a visit
+# date, and the quality gates then drop it as undated.
+parse_gbif_event_date <- function(event_date) {
+  x <- as.character(event_date)
+  start <- substr(x, 1L, 10L)
+  end <- substr(sub("^.*/", "", x), 1L, 10L)
+  one_day <- !is.na(x) & grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", start) & start == end
+  as.Date(ifelse(one_day, start, NA_character_), format = "%Y-%m-%d")
+}
+
 load_obs_for_tiling <- function(crs_local) {
+  inat_ids <- numeric()
   read_std <- function(path, source_name, mapper) {
     if (!file.exists(path)) {
       return(st_sf(
@@ -1077,6 +1104,7 @@ load_obs_for_tiling <- function(crs_local) {
   }
 
   inat_std <- read_std(RAW_INAT, "inat", function(raw) {
+    if ("id" %in% names(raw)) inat_ids <<- as.numeric(raw$id)
     if (!"common_name" %in% names(raw)) raw$common_name <- rep(NA_character_, nrow(raw))
     # ingest.R writes a pseudonym here (inat: + keyed hash), never the login.
     # Archives fetched before it did have no observer at all.
@@ -1117,12 +1145,18 @@ load_obs_for_tiling <- function(crs_local) {
     if (!"coordinateUncertaintyInMeters" %in% names(raw)) {
       raw$coordinateUncertaintyInMeters <- rep(NA_real_, nrow(raw))
     }
+    copies <- is_gbif_copy_of_inat(raw, inat_ids)
+    raw <- raw[!copies, , drop = FALSE]
+    raw$observed_on <- parse_gbif_event_date(raw$eventDate)
+    cat(sprintf(
+      "  → GBIF: %d copies of our iNaturalist records removed; %d of the other %d name no single day\n",
+      sum(copies), sum(is.na(raw$observed_on)), nrow(raw)
+    ))
     raw |>
       st_transform(crs_local) |>
       mutate(
         taxon_name = species,
         iconic_taxon_name = class,
-        observed_on = as_date(parse_date_time(eventDate, orders = c("Ymd", "Ymd HMS", "Ymd HMSz"), quiet = TRUE)),
         common_label = as.character(vernacularName),
         observation_source = "gbif",
         observation_weight = 1,
@@ -1242,12 +1276,27 @@ canopy_cache_stale_reason <- function(cache_path, source_path, core_tiles,
 
 .tiled_cache <- new.env(parent = emptyenv())
 
+# Observation files written after the tile caches, i.e. records the cached cells
+# have not seen. Same rule as the canopy cache above: a cache is only reusable
+# while it is newer than what it was built from.
+newer_observation_files <- function(cache_path) {
+  files <- c(RAW_INAT, RAW_GBIF)
+  app_on <- "1" %in% Sys.getenv(c("SUPABASE_OBSERVATIONS_ENABLED", "SUPABASE_OBSERVATIONS_REQUIRED"))
+  if (app_on && exists("RAW_SUPABASE_OBS")) files <- c(files, RAW_SUPABASE_OBS)
+  files <- files[file.exists(files)]
+  basename(files[file.mtime(files) > file.mtime(cache_path)])
+}
+
 run_tiled_processing <- function(force = FALSE) {
   cache_path <- file.path(DATA_PROC, "tiled_combined.rds")
   if (!force && exists("combined", envir = .tiled_cache, inherits = FALSE)) {
     return(get("combined", envir = .tiled_cache))
   }
-  if (!force && file.exists(cache_path)) {
+  newer <- if (!force && file.exists(cache_path)) newer_observation_files(cache_path) else character()
+  if (length(newer) > 0L) {
+    message("[tile_processing] Rebuilding tiles — newer than the cache: ", paste(newer, collapse = ", "))
+  }
+  if (!force && file.exists(cache_path) && length(newer) == 0L) {
     message("[tile_processing] Loading cached combined tiles: ", cache_path)
     combined <- readRDS(cache_path)
     assign("combined", combined, envir = .tiled_cache)
@@ -1393,7 +1442,7 @@ get_tiled_obs <- function() {
   if (exists("obs_all", envir = .tiled_cache, inherits = FALSE)) {
     return(get("obs_all", envir = .tiled_cache))
   }
-  if (file.exists(cache_path)) {
+  if (file.exists(cache_path) && length(newer_observation_files(cache_path)) == 0L) {
     return(readRDS(cache_path))
   }
   run_tiled_processing()

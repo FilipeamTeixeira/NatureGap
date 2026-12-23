@@ -17,6 +17,19 @@
 #   2. Edit the values in it (nothing else needs editing)
 #   3. Run it as above
 
+# A shell without LANG (cron, some editors) starts R in the C locale, where every
+# dash or accent is written out as "<e2><80><94>". Character type only: sorting
+# is unchanged.
+if (!isTRUE(l10n_info()[["UTF-8"]])) {
+  for (loc in c("en_US.UTF-8", "C.UTF-8")) {
+    if (nzchar(suppressWarnings(Sys.setlocale("LC_CTYPE", loc)))) break
+  }
+  if (!isTRUE(l10n_info()[["UTF-8"]])) {
+    warning("No UTF-8 locale: accents and dashes in the exports will be garbled.", call. = FALSE)
+  }
+  rm(loc)
+}
+
 library(here)
 library(sf)
 library(jsonlite)
@@ -240,8 +253,8 @@ INAT_QUALITY_GRADES <- c("research", "needs_id")
 # Fetched with id_above cursor pagination, so these are real ceilings rather
 # than aspirations: the previous &page= paging hit the v1 API's hard limit of
 # page * per_page <= 10000 and silently truncated every city to 10,000 records
-# (Porto's bbox holds 20,806 verifiable observations). Both fetchers now warn
-# when a bbox holds more than was downloaded.
+# (Porto's bbox holds 20,806 verifiable observations). GBIF warns when a bbox
+# holds more than was downloaded; iNaturalist stops and keeps the current file.
 INAT_MAX_RESULTS    <- 100000L  # total cap for bbox cursor pagination
 # occ_search cannot page past offset 100,000; beyond that GBIF needs a
 # credentialed occ_download. This is that ceiling, not a chosen sample size.
@@ -799,14 +812,23 @@ OPPORTUNITY_MAX_ACCURACY_M <- 125
 OPPORTUNITY_PERIOD_START   <- as.Date("2019-01-01")
 OPPORTUNITY_MIN_SITES      <- 10L    # blocks a species must be recorded at to be modelled
 OPPORTUNITY_CV_FOLDS       <- 5L
+# The records test holds out whole squares, so a block is never predicted from
+# the blocks beside it, and averages several ways of dealing the squares into
+# folds: with one, the label could turn on the seed (Amsterdam's birds passed
+# 1 of 5 random splits and 5 of 5 by square). A multiple of the block size.
+OPPORTUNITY_CV_SQUARE_M    <- 1000
+OPPORTUNITY_CV_REPEATS     <- 5L
+# Processes that share the species fits; each holds a copy of the visits.
+OPPORTUNITY_CORES          <- as.integer(Sys.getenv("OPPORTUNITY_CORES", unset = "4"))
 OPPORTUNITY_SEED           <- 20261005L
 # Every group counts. classify_taxon_group() labels; "mammal" there is every
 # vertebrate but birds (mammals, reptiles, amphibians, fish) and "other" is
 # what it leaves unclassified (molluscs, crustaceans, myriapods, worms, ...). Each group is
 # labelled per city by its own records test rather than left out: "checked",
-# "mismatch" (tested, did not match the records) or "insufficient" (too few
-# well-recorded blocks to test). Native species too rarely recorded to model
-# are listed per cell as recorded instead (OPPORTUNITY_RARE_LISTED).
+# "mismatch" (tested, did not match the records), "unclear" (tested, too
+# uncertain to say either) or "insufficient" (too few well-recorded blocks to
+# test). Native species too rarely recorded to model are listed per cell as
+# recorded instead (OPPORTUNITY_RARE_LISTED).
 OPPORTUNITY_GROUPS         <- c("bird", "mammal", "plant", "insect", "fungi", "other")
 OPPORTUNITY_RARE_LISTED    <- 10L    # rare species named per cell, rarest first
 # The gap compares each window with real windows that are alike but greener:
@@ -822,6 +844,16 @@ OPPORTUNITY_MATCH_VARS     <- c("water", "water_proximity", "noise", "traffic", 
 OPPORTUNITY_WELL_RECORDED_P <- 0.5   # P(recorded at least once | present) for a well-recorded block
 OPPORTUNITY_N_PERM         <- 200L
 OPPORTUNITY_PASS_RHO       <- 0.2
+# Range of rho: squares resampled with replacement, since neighbouring blocks
+# are not independent evidence. records_label() turns rho and range into a label.
+OPPORTUNITY_RANGE_LEVEL    <- 0.95
+OPPORTUNITY_RANGE_DRAWS    <- 1000L
+# Range given with each gap: how far it could move had other squares of the city
+# been recorded more or less. Each cell's is first-order (gap_variance());
+# citywide means need refits (gap_draws()), read on a sample of cells.
+OPPORTUNITY_GAP_RANGE_LEVEL <- 0.80
+OPPORTUNITY_GAP_REFITS      <- 100L
+OPPORTUNITY_GAP_REFIT_CELLS <- 2000L
 OPPORTUNITY_MIN_TEST_BLOCKS <- 20L
 OPPORTUNITY_WOODLAND <- c("Erithacus rubecula", "Parus major", "Cyanistes caeruleus",
                           "Sylvia atricapilla", "Certhia brachydactyla",

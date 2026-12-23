@@ -55,11 +55,15 @@
 # every time, and the labels travel with the numbers (PROC_OPPORTUNITY_MODEL):
 #   checked       per well-recorded block, the group's expected species predict
 #                 its recorded species beyond effort: partial Spearman rho >=
-#                 OPPORTUNITY_PASS_RHO, p < 0.05, after removing log visits.
-#   mismatch      tested on OPPORTUNITY_MIN_TEST_BLOCKS or more well-recorded
-#                 blocks and did not match — not a lack of data: Porto's plants
-#                 have ~10,000 records that follow botanists and gardens.
-#   insufficient  fewer well-recorded blocks than that: too few records to test.
+#                 OPPORTUNITY_PASS_RHO after removing log visits, and its whole
+#                 range above zero.
+#   mismatch      tested, and the whole range is below OPPORTUNITY_PASS_RHO.
+#   unclear       tested, but the range allows both a match and none.
+#   insufficient  fewer than OPPORTUNITY_MIN_TEST_BLOCKS well-recorded blocks:
+#                 too few records to test.
+# Expectations come from models that did not see the block or its 1 km square
+# (OPPORTUNITY_CV_SQUARE_M), averaged over OPPORTUNITY_CV_REPEATS ways of
+# dealing squares into folds; the range resamples squares.
 # Two citywide diagnostics are recorded beside them: signal (in well-recorded
 # blocks, cross-validated psi separates recorded from unrecorded species better
 # than psi permuted within species; also per group) and direction (woodland
@@ -74,7 +78,9 @@
 #   PROC_OPPORTUNITY        per cell: cell_id, land_use_window,
 #                           expected_species, opportunity_gap, top_species,
 #                           and per group g of OPPORTUNITY_GROUPS expected_<g>,
-#                           gap_<g>, top_<g>; rare_species_n, rare_species
+#                           gap_<g>, top_<g>; rare_species_n, rare_species;
+#                           opportunity_gap_low/_high (range, NA where nothing
+#                           greener was compared)
 #   PROC_OPPORTUNITY_MODEL  settings, data window, species counted, introduced
 #                           species left out and why, group labels, rare
 #                           species summary, greener-quarter thresholds and
@@ -110,6 +116,9 @@ OPPORTUNITY_COVARIATES <- c(OPPORTUNITY_HABITAT, OPPORTUNITY_PRESSURE, "log_cell
 
 opportunity_run <- function() {
   t_start <- Sys.time()
+  if (OPPORTUNITY_CV_SQUARE_M %% OPPORTUNITY_BLOCK_M != 0) {
+    stop("OPPORTUNITY_CV_SQUARE_M must be a multiple of OPPORTUNITY_BLOCK_M")
+  }
   if (!exists("land_use_class")) stop("land_use_class() not found in 06_export/export.R")
   if (!requireNamespace("FNN", quietly = TRUE)) stop("package FNN is required: install.packages(\"FNN\")")
   # Fail fast, before any fitting, if the introduced-species caches are absent.
@@ -158,7 +167,8 @@ opportunity_run <- function() {
       noise,
       traffic = traffic_exposure
     ) |>
-    mutate(block = paste(floor(x / OPPORTUNITY_BLOCK_M), floor(y / OPPORTUNITY_BLOCK_M), sep = "_"))
+    mutate(block = paste(floor(x / OPPORTUNITY_BLOCK_M), floor(y / OPPORTUNITY_BLOCK_M), sep = "_"),
+           square = paste(floor(x / OPPORTUNITY_CV_SQUARE_M), floor(y / OPPORTUNITY_CV_SQUARE_M), sep = "_"))
   grid_crs <- st_crs(grid)
   rm(grid, xy); invisible(gc())
 
@@ -174,7 +184,8 @@ opportunity_run <- function() {
   raw_vars <- c(OPPORTUNITY_HABITAT, OPPORTUNITY_PRESSURE)
   blocks <- cells |>
     group_by(block) |>
-    summarise(across(all_of(raw_vars), \(v) mean(v, na.rm = TRUE)), n_cells = n(), .groups = "drop") |>
+    summarise(across(all_of(raw_vars), \(v) mean(v, na.rm = TRUE)), n_cells = n(),
+              square = first(square), .groups = "drop") |>
     mutate(log_cells = log(n_cells))
 
   # Block statistics standardise both the blocks and the cell windows, so the
@@ -191,7 +202,16 @@ opportunity_run <- function() {
   }
 
   vis <- build_site_visits(records, setNames(cells$block, cells$cell_id))
-  folds_all <- assign_folds(blocks$block, OPPORTUNITY_CV_FOLDS, OPPORTUNITY_SEED)
+  folds_all <- lapply(seq_len(OPPORTUNITY_CV_REPEATS), function(r) {
+    assign_square_folds(blocks$block, blocks$square, OPPORTUNITY_CV_FOLDS, OPPORTUNITY_SEED + r - 1L)
+  })
+  # How often each square is drawn in each refit: the same draws for every
+  # species, so their gaps can be added up.
+  squares <- sort(unique(blocks$square))
+  set.seed(OPPORTUNITY_SEED)
+  square_counts <- replicate(OPPORTUNITY_GAP_REFITS,
+                             tabulate(sample(length(squares), replace = TRUE), length(squares)))
+  cores <- if (.Platform$OS.type == "windows") 1L else max(1L, OPPORTUNITY_CORES, na.rm = TRUE)
 
   # ── 1. Species models: cross-validated for the tests, full for the map ────
   fit_group <- function(grp) {
@@ -208,10 +228,13 @@ opportunity_run <- function() {
     site_idx_all <- match(v$site, sites)
     X_all <- design(blocks[match(sites, blocks$block), ])
     Z_all <- detection_design(v)
-    fold_of_site <- folds_all[sites]
+    square_of_site <- match(blocks$square[match(sites, blocks$block)], squares)
     det_by_species <- split(match(det$visit_id, v$visit_id), det$taxon_name)
 
-    fold_parts <- lapply(seq_len(OPPORTUNITY_CV_FOLDS), function(k) {
+    # One entry per repeat and fold.
+    fold_parts <- lapply(seq_len(OPPORTUNITY_CV_REPEATS * OPPORTUNITY_CV_FOLDS), function(i) {
+      fold_of_site <- folds_all[[(i - 1L) %/% OPPORTUNITY_CV_FOLDS + 1L]][sites]
+      k <- (i - 1L) %% OPPORTUNITY_CV_FOLDS + 1L
       tr_sites <- which(fold_of_site != k)
       te_sites <- which(fold_of_site == k)
       if (length(te_sites) == 0L || length(tr_sites) == 0L) return(NULL)
@@ -224,23 +247,35 @@ opportunity_run <- function() {
            Z_tr = Z_all[tr_v, , drop = FALSE], Z_te = Z_all[te_v, , drop = FALSE])
     })
 
-    per_species <- lapply(species, function(sp) {
+    per_species <- parallel::mclapply(species, function(sp) {
       y_all <- integer(nrow(v)); y_all[unique(det_by_species[[sp]])] <- 1L
-      cv <- do.call(rbind, lapply(seq_len(OPPORTUNITY_CV_FOLDS), function(k) {
-        fp <- fold_parts[[k]]
+      cv <- do.call(rbind, lapply(fold_parts, function(fp) {
         if (is.null(fp)) return(NULL)
         detected_tr <- rowsum(y_all[fp$tr_v], fp$tr_site, reorder = TRUE)[, 1] > 0
         fit <- fit_occupancy(fp$X_tr, fp$Z_tr, fp$tr_site, y_all[fp$tr_v], detected_tr)
         pr <- predict_sites(fit, fp$X_te, fp$Z_te, fp$te_site, y_all[fp$te_v])
         data.frame(block = sites[fp$te_sites], taxon_name = sp, group = grp, pr)
-      }))
+      })) |>
+        # Each repeat predicts every block once; the test uses their mean.
+        group_by(block, taxon_name, group) |>
+        summarise(psi = mean(psi), pstar = mean(pstar), detected = first(detected), .groups = "drop") |>
+        as.data.frame()
       detected_all <- rowsum(y_all, site_idx_all, reorder = TRUE)[, 1] > 0
       full <- fit_occupancy(X_all, Z_all, site_idx_all, y_all, detected_all)
-      list(cv = cv, beta = full$par[seq_len(full$kb)], converged = full$converged)
-    })
+      list(cv = cv, beta = full$par[seq_len(full$kb)], converged = full$converged,
+           uncertainty = occupancy_uncertainty(full, X_all, Z_all, site_idx_all, y_all, detected_all,
+                                               square_of_site, square_counts))
+    }, mc.cores = cores)
+    # mclapply returns a failed or killed worker's species as an error or NULL.
+    failed <- !vapply(per_species, is.list, logical(1))
+    if (any(failed)) {
+      stop(sprintf("%d of %d %s species could not be fitted, first: %s",
+                   sum(failed), length(species), grp, species[which(failed)[1]]))
+    }
     list(
       cv = do.call(rbind, lapply(per_species, `[[`, "cv")),
       beta = do.call(rbind, lapply(per_species, `[[`, "beta")),
+      uncertainty = lapply(per_species, `[[`, "uncertainty"),
       species = data.frame(taxon_name = species, group = grp,
                            converged = vapply(per_species, `[[`, logical(1), "converged")),
       visits = v |> count(site, name = "n_visits") |> rename(block = site) |> mutate(group = grp),
@@ -259,6 +294,7 @@ opportunity_run <- function() {
   species_tab <- do.call(rbind, lapply(fits, `[[`, "species"))
   block_visits <- do.call(rbind, lapply(fits, `[[`, "visits"))
   rownames(beta) <- species_tab$taxon_name
+  uncertainty <- do.call(c, lapply(fits, `[[`, "uncertainty"))
 
   island_kept <- species_tab$taxon_name[binomial(species_tab$taxon_name) %in% attr(intro, "island_only")]
 
@@ -368,11 +404,59 @@ opportunity_run <- function() {
     top_g[[g]] <- top_push(top_g[[g]], d, s)
   }
 
+  # ── Ranges ─────────────────────────────────────────────────────────────────
+  # Only where there is a comparison: a cell already in the greener quarter has
+  # a gap of zero by definition, not a certain one, so it gets no range. All or
+  # nothing: leaving out a species whose fit has no curvature would make every
+  # range look narrower than it is.
+  gap_z <- qnorm((1 + OPPORTUNITY_GAP_RANGE_LEVEL) / 2)
+  gap_total <- rowSums(gap_g)
+  gap_sd <- rep(NA_real_, n_cells)
+  gap_mean <- function(g) list(mean = NA_real_, low = NA_real_, high = NA_real_)
+  range_check <- NULL
+  no_range <- species_tab$taxon_name[vapply(uncertainty, is.null, logical(1))]
+  if (length(no_range) > 0L) {
+    warning(sprintf("Opportunity gap ranges withheld for %s: no usable curvature for %s",
+                    CITY_ID, paste(no_range, collapse = ", ")), call. = FALSE)
+  } else if (any(matched)) {
+    gap_sd[matched] <- sqrt(gap_variance(beta, lapply(uncertainty, `[[`, "shifts"), X_now,
+                                         which(matched), match_idx[matched, , drop = FALSE], cores))
+    set.seed(OPPORTUNITY_SEED)
+    probe <- which(matched)
+    probe <- probe[sample.int(length(probe), min(length(probe), OPPORTUNITY_GAP_REFIT_CELLS))]
+    refits <- gap_draws(lapply(uncertainty, `[[`, "draws"), sp_group, X_now,
+                        probe, match_idx[probe, , drop = FALSE], cores)
+    # A citywide mean's range comes from the refits' own means: neighbouring
+    # cells' gaps move together, so averaging the cells' ranges would be wrong.
+    gap_mean <- function(g) {
+      g <- intersect(g, rownames(refits$by_group))
+      if (length(g) == 0L) return(list(mean = NA_real_, low = NA_real_, high = NA_real_))
+      m <- mean(rowSums(gap_g[matched, g, drop = FALSE]))
+      half <- gap_z * sd(colSums(refits$by_group[g, , drop = FALSE]))
+      list(mean = m, low = m - half, high = m + half)
+    }
+    # First order can be too narrow for a cell too, most where records are few
+    # (Yokohama), so the cells' ranges are widened until they hold their share of
+    # the refits. Never narrowed.
+    refit_sd <- apply(refits$total, 1, sd)
+    away <- abs(refits$total - gap_total[probe]) / gap_sd[probe]
+    widened <- max(1, unname(quantile(away, OPPORTUNITY_GAP_RANGE_LEVEL, na.rm = TRUE)) / gap_z)
+    range_check <- list(
+      cells = length(probe), refits = OPPORTUNITY_GAP_REFITS,
+      widthRatio = median(gap_sd[probe] / refit_sd),
+      refitsInside = mean(away <= gap_z, na.rm = TRUE),
+      widened = widened
+    )
+    gap_sd <- gap_sd * widened
+  }
+  gap_low <- gap_total - gap_z * gap_sd
+  gap_high <- gap_total + gap_z * gap_sd
+
   cells_out <- data.frame(
     cell_id = cells$cell_id,
     land_use_window = W$land_use,
     expected_species = round(rowSums(expected_g), 4),
-    opportunity_gap = round(replace(rowSums(gap_g), no_match, NA), 4),
+    opportunity_gap = round(replace(gap_total, no_match, NA), 4),
     top_species = top_names(top_all)
   )
   # Every configured group gets its columns, zero where it has no species, so
@@ -413,6 +497,8 @@ opportunity_run <- function() {
   }
   cells_out$rare_species_n <- rare_n
   cells_out$rare_species <- rare_names
+  cells_out$opportunity_gap_low <- round(gap_low, 4)
+  cells_out$opportunity_gap_high <- round(gap_high, 4)
 
   # ── 4. Validation ──────────────────────────────────────────────────────────
   auc <- function(score, y) {
@@ -458,15 +544,18 @@ opportunity_run <- function() {
     left_join(block_visits, by = c("group", "block"))
   records_by_group <- lapply(split(block_scores, block_scores$group), function(d) {
     d <- d[d$median_pstar >= OPPORTUNITY_WELL_RECORDED_P, ]
-    out <- list(blocks = nrow(d), rho = NA_real_, p = NA_real_,
+    d$square <- blocks$square[match(d$block, blocks$block)]
+    out <- list(blocks = nrow(d), squares = length(unique(d$square)),
+                rho = NA_real_, rhoLow = NA_real_, rhoHigh = NA_real_,
                 tested = nrow(d) >= OPPORTUNITY_MIN_TEST_BLOCKS)
     if (out$tested) {
-      z <- log(d$n_visits)
-      ra <- resid(lm(rank(d$expected) ~ rank(z))); rb <- resid(lm(rank(d$recorded) ~ rank(z)))
-      ct <- suppressWarnings(stats::cor.test(ra, rb))
-      out$rho <- unname(ct$estimate); out$p <- ct$p.value
+      out$rho <- partial_rho(d$expected, d$recorded, d$n_visits)
+      range <- partial_rho_range(d$expected, d$recorded, d$n_visits, d$square,
+                                 OPPORTUNITY_RANGE_LEVEL, OPPORTUNITY_RANGE_DRAWS, OPPORTUNITY_SEED)
+      out$rhoLow <- range[1]; out$rhoHigh <- range[2]
     }
-    out$pass <- out$tested && isTRUE(out$rho >= OPPORTUNITY_PASS_RHO && out$p < 0.05)
+    out$label <- records_label(out$tested, out$rho, out$rhoLow, out$rhoHigh, OPPORTUNITY_PASS_RHO)
+    out$pass <- identical(out$label, "checked")
     out
   })
   tested <- Filter(function(r) r$tested, records_by_group)
@@ -492,20 +581,23 @@ opportunity_run <- function() {
   change_total <- sum(abs(gap_g))
   labels <- setNames(lapply(OPPORTUNITY_GROUPS, function(g) {
     r <- records_by_group[[g]]
-    label <- if (is.null(r) || !r$tested) "insufficient" else if (r$pass) "checked" else "mismatch"
-    list(label = label,
+    list(label = if (is.null(r)) "insufficient" else r$label,
          species = sum(species_tab$group == g),
          records = sum(records$group == g),
          wellRecordedBlocks = if (is.null(r)) 0L else r$blocks,
+         squares = if (is.null(r)) 0L else r$squares,
          rho = if (is.null(r)) NA_real_ else r$rho,
-         p = if (is.null(r)) NA_real_ else r$p,
-         gapShare = if (change_total > 0) sum(abs(gap_g[, g])) / change_total else NA_real_)
+         rhoLow = if (is.null(r)) NA_real_ else r$rhoLow,
+         rhoHigh = if (is.null(r)) NA_real_ else r$rhoHigh,
+         gapShare = if (change_total > 0) sum(abs(gap_g[, g])) / change_total else NA_real_,
+         gapMean = gap_mean(g))
   }), OPPORTUNITY_GROUPS)
 
   validation <- list(
     pass = signal$pass && records_pass && direction_pass,
     labels = labels,
     signal = signal,
+    gapRange = range_check,
     records = list(pass = records_pass, byGroup = records_by_group),
     direction = list(pass = direction_pass, checks = direction)
   )
@@ -518,6 +610,9 @@ opportunity_run <- function() {
       blockM = OPPORTUNITY_BLOCK_M, windowM = OPPORTUNITY_WINDOW_M,
       maxAccuracyM = OPPORTUNITY_MAX_ACCURACY_M, periodStart = format(OPPORTUNITY_PERIOD_START),
       minSites = OPPORTUNITY_MIN_SITES, cvFolds = OPPORTUNITY_CV_FOLDS, seed = OPPORTUNITY_SEED,
+      cvRepeats = OPPORTUNITY_CV_REPEATS, cvSquareM = OPPORTUNITY_CV_SQUARE_M,
+      passRho = OPPORTUNITY_PASS_RHO, rangeLevel = OPPORTUNITY_RANGE_LEVEL,
+      gapRangeLevel = OPPORTUNITY_GAP_RANGE_LEVEL, gapRefits = OPPORTUNITY_GAP_REFITS,
       groups = OPPORTUNITY_GROUPS, habitatLever = OPPORTUNITY_HABITAT_LEVER,
       habitatQuantile = OPPORTUNITY_HABITAT_Q, matchK = OPPORTUNITY_MATCH_K,
       matchVars = OPPORTUNITY_MATCH_VARS, covariates = OPPORTUNITY_COVARIATES
@@ -550,7 +645,11 @@ opportunity_run <- function() {
       gapMedian = median(cells_out$opportunity_gap, na.rm = TRUE),
       gapP90 = unname(quantile(cells_out$opportunity_gap, 0.9, na.rm = TRUE)),
       gapNegativeShare = mean(cells_out$opportunity_gap < 0, na.rm = TRUE),
-      checkedGapShare = sum(vapply(labels, function(l) if (l$label == "checked") l$gapShare else 0, numeric(1)), na.rm = TRUE)
+      checkedGapShare = sum(vapply(labels, function(l) if (l$label == "checked") l$gapShare else 0, numeric(1)), na.rm = TRUE),
+      # Over the cells compared with greener places, like each label's gapMean.
+      gapMean = gap_mean(OPPORTUNITY_GROUPS),
+      # Cells whose whole range is a gain, or a loss.
+      gapClearShare = mean((gap_low > 0 | gap_high < 0)[matched])
     ),
     validation = validation,
     runtimeMin = round(as.numeric(Sys.time() - t_start, units = "mins"), 2)
@@ -586,7 +685,7 @@ if (!is.null(opportunity_result)) {
   cat("  labels: ", paste(vapply(names(v$labels), function(g) {
     l <- v$labels[[g]]
     sprintf("%s %s (%d species%s)", g, l$label, l$species,
-            if (is.finite(l$rho)) sprintf(", rho %.2f", l$rho) else "")
+            if (is.finite(l$rho)) sprintf(", rho %.2f [%.2f, %.2f]", l$rho, l$rhoLow, l$rhoHigh) else "")
   }, character(1)), collapse = "; "), "\n", sep = "")
   cat(sprintf(
     "  checked share of the change %.0f%%; signal AUC %.3f vs %.3f (%s); direction %d of %d (%s); rare species listed: %d (%d records)\n",
@@ -595,6 +694,14 @@ if (!is.null(opportunity_result)) {
     sum(v$direction$checks$right), nrow(v$direction$checks), if (v$direction$pass) "pass" else "fail",
     rec$rare$species, rec$rare$records
   ))
+  gm <- rec$summary$gapMean
+  cat(sprintf("  mean gap where compared %.2f [%.2f, %.2f]; clear gain or loss in %.0f%% of those cells\n",
+              gm$mean, gm$low, gm$high, 100 * rec$summary$gapClearShare))
+  if (!is.null(v$gapRange)) {
+    cat(sprintf("  cells' ranges against %d refits: width ratio %.2f, %.0f%% of refits inside, widened x%.2f to hold %.0f%%\n",
+                v$gapRange$refits, v$gapRange$widthRatio, 100 * v$gapRange$refitsInside,
+                v$gapRange$widened, 100 * rec$settings$gapRangeLevel))
+  }
   gq <- rec$greenerQuarter
   cat(sprintf(
     "  greener places: %d cells compared (median match distance %.2f sd, p95 %.2f), %d already in the greener quarter, %d without a match; gap below zero in %.0f%%\n",

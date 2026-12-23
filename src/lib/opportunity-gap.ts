@@ -16,7 +16,7 @@
  */
 
 export type OpportunityGroupId = 'bird' | 'mammal' | 'plant' | 'insect' | 'fungi' | 'other';
-export type OpportunityGroupLabel = 'checked' | 'mismatch' | 'insufficient';
+export type OpportunityGroupLabel = 'checked' | 'mismatch' | 'unclear' | 'insufficient';
 /** Which tile field the layer draws: every group, or only the checked ones. */
 export type OpportunityMode = 'all' | 'checked';
 
@@ -41,6 +41,7 @@ export const OPPORTUNITY_GROUP_NAMES: Record<OpportunityGroupId, string> = {
 export const OPPORTUNITY_LABEL_TEXT: Record<OpportunityGroupLabel, string> = {
   checked: 'Checked against records',
   mismatch: 'Didn’t match the records',
+  unclear: 'Not clear yet',
   insufficient: 'Too few records to check',
 };
 
@@ -86,6 +87,12 @@ export interface CellOpportunityGroup {
 export interface CellOpportunity {
   expected: number | null;
   gap: number | null;
+  /**
+   * The gap's 80% range. Null for parks (cells' ranges cannot be averaged), the
+   * tile-only preview, cells with nothing greener to compare with, and exports
+   * from before it existed.
+   */
+  range: { low: number; high: number } | null;
   gapChecked: number | null;
   /** Empty for parks and for the tile-only preview. */
   groups: CellOpportunityGroup[];
@@ -114,7 +121,7 @@ function isGroupId(value: unknown): value is OpportunityGroupId {
 }
 
 function isLabel(value: unknown): value is OpportunityGroupLabel {
-  return value === 'checked' || value === 'mismatch' || value === 'insufficient';
+  return value === 'checked' || value === 'mismatch' || value === 'unclear' || value === 'insufficient';
 }
 
 /** Null when the manifest predates the stage or the stage did not run. */
@@ -174,10 +181,13 @@ export function parseCellOpportunity(value: unknown): CellOpportunity | null {
       })
     : [];
   const rare = asObject(object.rare);
+  const low = finite(object.gapLow);
+  const high = finite(object.gapHigh);
 
   return {
     expected: finite(object.expected),
     gap: finite(object.gap),
+    range: low != null && high != null ? { low, high } : null,
     gapChecked: finite(object.gapChecked),
     groups,
     top: strings(object.top),
@@ -195,11 +205,17 @@ export function opportunityFromRender(render: {
   return {
     expected: render.expectedSpecies ?? null,
     gap: render.opportunityGap ?? null,
+    range: null,
     gapChecked: render.opportunityGapChecked ?? null,
     groups: [],
     top: [],
     rare: null,
   };
+}
+
+/** False only when a range is known and allows both a gain and a loss. */
+export function opportunityDirectionClear(range: CellOpportunity['range']): boolean {
+  return !range || range.low > 0 || range.high < 0;
 }
 
 /** "+3.2", "−1.4", "0" — species counts to one decimal with a real minus sign. */

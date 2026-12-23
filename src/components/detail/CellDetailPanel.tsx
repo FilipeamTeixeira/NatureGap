@@ -306,7 +306,7 @@ export default function CellDetailPanel({
   // else, so they show those alone.
   const headline = cell.focus
     ? focusHeadline(cell.focus)
-    : cell.opportunity ? opportunityHeadline(cell.opportunity.gap) : null;
+    : cell.opportunity ? opportunityHeadline(cell.opportunity) : null;
   const opportunityOnly = cell.opportunityOnly === true;
   const isPark = scale === 'patch';
   const tabs = opportunityOnly ? TABS.filter((t) => t.id !== 'biodiversity' && t.id !== 'habitat') : TABS;
